@@ -15,7 +15,7 @@ API_ROUTES = (
     {"method": "POST", "path": "/api/v1/cellar/commit", "description": "Ingest, align, gate, reduce, and commit a mud-pit batch"},
     {"method": "GET", "path": "/api/v1/cellar/epochs", "description": "Inspect committed and rolled-back cellar checkpoint epochs"},
     {"method": "POST", "path": "/api/v1/cellar/rollback", "description": "Rollback to a target epoch and advance cross-module fences"},
-    {"method": "POST", "path": "/api/v1/cellar/retract", "description": "Exact subtractive late-pit retraction against active ledger"},
+    {"method": "POST", "path": "/api/v1/cellar/retract", "description": "Formal deterministic-replay correction: ledger, spoilage holds, and model weights match an as-never-sampled state"},
 )
 
 

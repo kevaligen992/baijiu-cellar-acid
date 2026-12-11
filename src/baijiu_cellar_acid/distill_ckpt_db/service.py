@@ -15,6 +15,9 @@ from .contracts import (
     CommitEpochRequest,
     EpochCheckpointRecord,
     EpochConflictError,
+    ReplayEpochInput,
+    RetractionCorrectionRequest,
+    RetractionPlan,
     RetractionReceipt,
     RollbackIsolationReceipt,
     SpoilageHoldRecord,
@@ -68,6 +71,19 @@ CREATE TABLE IF NOT EXISTS spoilage_holds (
 );
 """
 
+# Columns added by the formal-correction migration. Old file databases are upgraded in place.
+_EPOCH_ADDED_COLUMNS = (
+    ("cutoff_day", "INTEGER"),
+    ("micro_batch_size", "INTEGER"),
+    ("epoch_kind", "TEXT NOT NULL DEFAULT 'commit'"),
+    ("retract_pit_key", "TEXT"),
+)
+_PIT_ADDED_COLUMNS = (("reading_json", "TEXT"),)
+
+
+def _pit_key_json(pit_key: Tuple[str, str, int, int]) -> str:
+    return json.dumps(list(pit_key), separators=(",", ":"))
+
 
 class DistillCkptDbService:
     """SQLite WAL checkpoint ledger with BEGIN IMMEDIATE concurrency, dedupe, retraction, and rollback."""
@@ -82,9 +98,17 @@ class DistillCkptDbService:
             self._conn.execute("PRAGMA journal_mode = WAL")
             self._conn.execute("PRAGMA synchronous = NORMAL")
         self._conn.executescript(_SCHEMA_SQL)
+        self._migrate_columns("distill_epochs", _EPOCH_ADDED_COLUMNS)
+        self._migrate_columns("pit_commits", _PIT_ADDED_COLUMNS)
         self._conn.execute(
             "INSERT OR IGNORE INTO ledger_meta (singleton_id, current_epoch_id, current_epoch_fence, active_policy_revision) VALUES (1, 0, 0, 1)"
         )
+
+    def _migrate_columns(self, table: str, columns: Tuple[Tuple[str, str], ...]) -> None:
+        existing = {row["name"] for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        for name, decl in columns:
+            if name not in existing:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
     def close(self) -> None:
         self._conn.close()
@@ -134,6 +158,9 @@ class DistillCkptDbService:
     def commit_epoch(self, request: CommitEpochRequest) -> EpochCheckpointRecord:
         if not request.batch_key.strip():
             raise ValueError("batch_key must be non-empty")
+        replay_readings = tuple(request.pit_readings)
+        if replay_readings and len(replay_readings) != len(request.pit_deltas):
+            raise ValueError("pit_readings length must match pit_deltas length for deterministic replay storage")
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             existing = self._conn.execute("SELECT * FROM distill_epochs WHERE batch_key = ?", (request.batch_key,)).fetchone()
@@ -153,22 +180,32 @@ class DistillCkptDbService:
 
             now_ts = time.time()
             cur = self._conn.execute(
-                "INSERT INTO distill_epochs (epoch_fence, batch_key, status, policy_revision, accumulator_json, weights_json, state_digest, weight_digest, created_at) "
-                "VALUES (?, ?, 'committed', ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO distill_epochs (epoch_fence, batch_key, status, policy_revision, accumulator_json, weights_json, "
+                "state_digest, weight_digest, created_at, cutoff_day, micro_batch_size, epoch_kind, retract_pit_key) "
+                "VALUES (?, ?, 'committed', ?, ?, ?, ?, ?, ?, ?, ?, 'commit', NULL)",
                 (
                     cur_fence, request.batch_key, request.policy_revision,
                     json.dumps(asdict(request.accumulator), sort_keys=True),
                     json.dumps(asdict(request.weights), sort_keys=True),
                     request.accumulator.state_digest, self._weight_digest(request.weights), now_ts,
+                    request.cutoff_day, request.micro_batch_size,
                 ),
             )
             new_epoch_id = int(cur.lastrowid)
-            for delta in request.pit_deltas:
-                if delta.active_count > 0:
-                    self._conn.execute(
-                        "INSERT INTO pit_commits (epoch_id, cellar_row_id, pit_code, ferment_day, sample_seq, delta_json, retracted) VALUES (?, ?, ?, ?, ?, ?, 0)",
-                        (new_epoch_id, delta.cellar_row_id, delta.pit_code, delta.ferment_day, delta.sample_seq, json.dumps(asdict(delta), sort_keys=True)),
-                    )
+            for idx, delta in enumerate(request.pit_deltas):
+                reading_json = None
+                if replay_readings:
+                    reading_json = json.dumps(dict(replay_readings[idx]), sort_keys=True, ensure_ascii=False)
+                # Zero-delta rows (quarantined / fully attenuated pits) are persisted too so that
+                # isolated pits remain retractable and replay inputs stay complete.
+                self._conn.execute(
+                    "INSERT INTO pit_commits (epoch_id, cellar_row_id, pit_code, ferment_day, sample_seq, delta_json, retracted, reading_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
+                    (
+                        new_epoch_id, delta.cellar_row_id, delta.pit_code, delta.ferment_day, delta.sample_seq,
+                        json.dumps(asdict(delta), sort_keys=True), reading_json,
+                    ),
+                )
             for dec in request.spoilage_decisions:
                 if dec.decision_label != "normal":
                     self._conn.execute(
@@ -187,19 +224,225 @@ class DistillCkptDbService:
             self._conn.execute("ROLLBACK")
             raise
 
+    # ------------------------------------------------------------------
+    # Formal correction support: deterministic replay planning & commit
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_pit_key(row: sqlite3.Row) -> Tuple[str, str, int, int]:
+        return str(row["cellar_row_id"]), str(row["pit_code"]), int(row["ferment_day"]), int(row["sample_seq"])
+
+    def _find_committed_pit_row(self, pit_key: Tuple[str, str, int, int]) -> Optional[sqlite3.Row]:
+        return self._conn.execute(
+            "SELECT pc.* FROM pit_commits pc "
+            "JOIN distill_epochs de ON de.epoch_id = pc.epoch_id "
+            "WHERE pc.cellar_row_id = ? AND pc.pit_code = ? AND pc.ferment_day = ? AND pc.sample_seq = ? AND de.status = 'committed' "
+            "ORDER BY pc.commit_id DESC LIMIT 1",
+            pit_key,
+        ).fetchone()
+
+    def _find_correction_for_pit(self, pit_key: Tuple[str, str, int, int]) -> Optional[sqlite3.Row]:
+        return self._conn.execute(
+            "SELECT * FROM distill_epochs WHERE epoch_kind = 'correction' AND status = 'committed' AND retract_pit_key = ? "
+            "ORDER BY epoch_id DESC LIMIT 1",
+            (_pit_key_json(pit_key),),
+        ).fetchone()
+
+    def _list_retracted_keys(self) -> Tuple[Tuple[str, str, int, int], ...]:
+        rows = self._conn.execute(
+            "SELECT DISTINCT cellar_row_id, pit_code, ferment_day, sample_seq FROM pit_commits WHERE retracted = 1"
+        ).fetchall()
+        return tuple(self._row_pit_key(row) for row in rows)
+
+    def prepare_retraction(
+        self, cellar_row_id: str, pit_code: str, ferment_day: int, sample_seq: int
+    ) -> RetractionPlan:
+        """Read-only planning step; performs no writes so it cannot leave a half-applied state."""
+        cur_epoch, cur_fence, cur_policy = self.get_meta()
+        if cur_epoch <= 0:
+            raise ValueError("Cannot retract pit commit from an empty ledger")
+        pit_key = (cellar_row_id, pit_code, int(ferment_day), int(sample_seq))
+        pit_row = self._find_committed_pit_row(pit_key)
+        if pit_row is None:
+            raise KeyError(f"No committed pit record for {pit_key}")
+        source_epoch_id = int(pit_row["epoch_id"])
+
+        prior_correction = self._find_correction_for_pit(pit_key)
+        already = int(pit_row["retracted"]) == 1
+        retracted_keys = self._list_retracted_keys()
+        # Replay must also cover the source epochs of previously retracted pits, otherwise an
+        # earlier correction would be silently reintroduced by a later replay chain.
+        earliest_source_epoch = source_epoch_id
+        if retracted_keys:
+            earliest_row = self._conn.execute(
+                "SELECT MIN(pc.epoch_id) AS min_epoch FROM pit_commits pc "
+                "JOIN distill_epochs de ON de.epoch_id = pc.epoch_id "
+                "WHERE pc.retracted = 1 AND de.status = 'committed'"
+            ).fetchone()
+            if earliest_row is not None and earliest_row["min_epoch"] is not None:
+                earliest_source_epoch = min(earliest_source_epoch, int(earliest_row["min_epoch"]))
+        data_epoch_rows = self._conn.execute(
+            "SELECT epoch_id, cutoff_day, micro_batch_size FROM distill_epochs "
+            "WHERE status = 'committed' AND epoch_kind = 'commit' AND epoch_id >= ? ORDER BY epoch_id ASC",
+            (earliest_source_epoch,),
+        ).fetchall()
+        replay_epoch_ids = tuple(int(r["epoch_id"]) for r in data_epoch_rows)
+        replay_available = all(r["cutoff_day"] is not None and r["micro_batch_size"] is not None for r in data_epoch_rows)
+        if replay_available:
+            for epoch_id in replay_epoch_ids:
+                missing = self._conn.execute(
+                    "SELECT 1 FROM pit_commits WHERE epoch_id = ? AND reading_json IS NULL LIMIT 1", (epoch_id,)
+                ).fetchone()
+                if missing is not None:
+                    replay_available = False
+                    break
+        return RetractionPlan(
+            pit_key=pit_key,
+            source_commit_id=int(pit_row["commit_id"]),
+            source_epoch_id=source_epoch_id,
+            already_retracted=already,
+            prior_correction_epoch_id=int(prior_correction["epoch_id"]) if prior_correction is not None else None,
+            expected_head_epoch_id=cur_epoch,
+            head_epoch_fence=cur_fence,
+            head_policy_revision=cur_policy,
+            replay_epoch_ids=replay_epoch_ids,
+            replay_available=replay_available,
+            excluded_retracted_keys=retracted_keys,
+        )
+
+    def fetch_replay_input(self, epoch_id: int) -> ReplayEpochInput:
+        """Streams one epoch's deterministic replay inputs; callers process batches one at a time."""
+        epoch_row = self._conn.execute(
+            "SELECT epoch_fence, policy_revision, cutoff_day, micro_batch_size FROM distill_epochs WHERE epoch_id = ?",
+            (epoch_id,),
+        ).fetchone()
+        if epoch_row is None:
+            raise KeyError(f"Replay epoch {epoch_id} does not exist")
+        if epoch_row["cutoff_day"] is None or epoch_row["micro_batch_size"] is None:
+            raise ValueError(f"Epoch {epoch_id} predates deterministic-replay storage")
+        pit_rows = self._conn.execute(
+            "SELECT reading_json FROM pit_commits WHERE epoch_id = ? ORDER BY commit_id ASC", (epoch_id,)
+        ).fetchall()
+        readings = tuple(json.loads(str(row["reading_json"])) for row in pit_rows)
+        return ReplayEpochInput(
+            epoch_id=epoch_id,
+            epoch_fence=int(epoch_row["epoch_fence"]),
+            policy_revision=int(epoch_row["policy_revision"]),
+            cutoff_day=int(epoch_row["cutoff_day"]),
+            micro_batch_size=int(epoch_row["micro_batch_size"]),
+            pit_readings=readings,
+        )
+
+    def fetch_epoch_checkpoint(self, epoch_id: int) -> EpochCheckpointRecord:
+        row = self._conn.execute("SELECT * FROM distill_epochs WHERE epoch_id = ?", (epoch_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"Epoch {epoch_id} does not exist")
+        return self._row_to_checkpoint(row)
+
+    def commit_retraction_correction(self, request: RetractionCorrectionRequest) -> RetractionReceipt:
+        """Atomically applies a recomputed correction; crash-safe via a single SQLite write txn."""
+        plan = request.plan
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur_epoch, cur_fence, cur_policy = self.get_meta()
+
+            existing = self._conn.execute(
+                "SELECT * FROM distill_epochs WHERE batch_key = ?", (request.retract_batch_key,)
+            ).fetchone()
+            if existing is not None:
+                ckpt = self._row_to_checkpoint(existing, replay=True)
+                self._conn.execute("COMMIT")
+                return RetractionReceipt(
+                    retracted_epoch_id=plan.source_epoch_id, new_epoch_id=ckpt.epoch_id, epoch_fence=cur_fence,
+                    pit_key=plan.pit_key, updated_accumulator=ckpt.accumulator, already_retracted=True,
+                    corrected_weights=ckpt.weights, corrected_weight_digest=ckpt.weight_digest,
+                    correction_mode="formal_replay", idempotent_replay=True,
+                    retract_batch_key=request.retract_batch_key,
+                )
+
+            pit_row = self._find_committed_pit_row(plan.pit_key)
+            if pit_row is None or int(pit_row["retracted"]) == 1:
+                # A concurrent correction already retracted this pit: surface that correction idempotently.
+                prior = self._find_correction_for_pit(plan.pit_key)
+                if prior is not None:
+                    prior_ckpt = self._row_to_checkpoint(prior)
+                    self._conn.execute("COMMIT")
+                    return RetractionReceipt(
+                        retracted_epoch_id=plan.source_epoch_id, new_epoch_id=prior_ckpt.epoch_id,
+                        epoch_fence=cur_fence, pit_key=plan.pit_key,
+                        updated_accumulator=prior_ckpt.accumulator, already_retracted=True,
+                        corrected_weights=prior_ckpt.weights, corrected_weight_digest=prior_ckpt.weight_digest,
+                        correction_mode="formal_replay", idempotent_replay=True,
+                        retract_batch_key=request.retract_batch_key,
+                    )
+                raise EpochConflictError(f"Retraction target {plan.pit_key} changed during correction commit")
+
+            if cur_epoch != request.expected_head_epoch_id or cur_fence != request.expected_epoch_fence:
+                raise EpochConflictError(
+                    f"Ledger moved between retraction plan and commit: head {cur_epoch}/{cur_fence} "
+                    f"vs expected {request.expected_head_epoch_id}/{request.expected_epoch_fence}"
+                )
+            if request.corrected_accumulator.epoch_fence != cur_fence or request.corrected_weights.epoch_fence != cur_fence:
+                raise EpochConflictError("Correction payload fence mismatch against active ledger fence")
+
+            now_ts = time.time()
+            self._conn.execute(
+                "UPDATE pit_commits SET retracted = 1, retracted_at = ? WHERE commit_id = ?",
+                (now_ts, plan.source_commit_id),
+            )
+            for epoch_id, decisions in request.rebuilt_spoilage_decisions.items():
+                self._conn.execute("DELETE FROM spoilage_holds WHERE epoch_id = ?", (epoch_id,))
+                policy_rev = cur_policy
+                epoch_row = self._conn.execute(
+                    "SELECT policy_revision FROM distill_epochs WHERE epoch_id = ?", (epoch_id,)
+                ).fetchone()
+                if epoch_row is not None:
+                    policy_rev = int(epoch_row["policy_revision"])
+                for dec in decisions:
+                    if dec.decision_label == "normal":
+                        continue
+                    self._conn.execute(
+                        "INSERT INTO spoilage_holds (epoch_id, cellar_row_id, pit_code, ferment_day, sample_seq, decision_label, risk_logit, normalized_risk_prob, attenuation_weight, reason, policy_revision) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (epoch_id, dec.cellar_row_id, dec.pit_code, dec.ferment_day, dec.sample_seq, dec.decision_label, dec.risk_logit, dec.normalized_risk_prob, dec.attenuation_weight, dec.reason, policy_rev),
+                    )
+
+            corrected_acc = request.corrected_accumulator
+            corrected_w = request.corrected_weights
+            cur = self._conn.execute(
+                "INSERT INTO distill_epochs (epoch_fence, batch_key, status, policy_revision, accumulator_json, weights_json, "
+                "state_digest, weight_digest, created_at, cutoff_day, micro_batch_size, epoch_kind, retract_pit_key) "
+                "VALUES (?, ?, 'committed', ?, ?, ?, ?, ?, ?, NULL, NULL, 'correction', ?)",
+                (
+                    cur_fence, request.retract_batch_key, cur_policy,
+                    json.dumps(asdict(corrected_acc), sort_keys=True),
+                    json.dumps(asdict(corrected_w), sort_keys=True),
+                    corrected_acc.state_digest, self._weight_digest(corrected_w), now_ts,
+                    _pit_key_json(plan.pit_key),
+                ),
+            )
+            new_epoch_id = int(cur.lastrowid)
+            self._conn.execute("UPDATE ledger_meta SET current_epoch_id = ? WHERE singleton_id = 1", (new_epoch_id,))
+            self._conn.execute("COMMIT")
+            return RetractionReceipt(
+                retracted_epoch_id=plan.source_epoch_id, new_epoch_id=new_epoch_id, epoch_fence=cur_fence,
+                pit_key=plan.pit_key, updated_accumulator=corrected_acc, already_retracted=False,
+                corrected_weights=corrected_w, corrected_weight_digest=self._weight_digest(corrected_w),
+                correction_mode="formal_replay", idempotent_replay=False,
+                retract_batch_key=request.retract_batch_key,
+            )
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
     def retract_pit_commit(self, cellar_row_id: str, pit_code: str, ferment_day: int, sample_seq: int, retract_batch_key: str) -> RetractionReceipt:
+        """Legacy exact-subtraction retraction. Kept for ledgers without deterministic replay inputs."""
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             cur_epoch, cur_fence, cur_policy = self.get_meta()
             if cur_epoch <= 0:
                 raise ValueError("Cannot retract pit commit from an empty ledger")
-            pit_row = self._conn.execute(
-                "SELECT pc.commit_id, pc.epoch_id, pc.delta_json, pc.retracted FROM pit_commits pc "
-                "JOIN distill_epochs de ON de.epoch_id = pc.epoch_id "
-                "WHERE pc.cellar_row_id = ? AND pc.pit_code = ? AND pc.ferment_day = ? AND pc.sample_seq = ? AND de.status = 'committed' "
-                "ORDER BY pc.commit_id DESC LIMIT 1",
-                (cellar_row_id, pit_code, ferment_day, sample_seq),
-            ).fetchone()
+            pit_row = self._find_committed_pit_row((cellar_row_id, pit_code, ferment_day, sample_seq))
             if pit_row is None:
                 raise KeyError(f"No committed pit record for {(cellar_row_id, pit_code, ferment_day, sample_seq)}")
             latest_row = self._conn.execute("SELECT * FROM distill_epochs WHERE epoch_id = ?", (cur_epoch,)).fetchone()
@@ -207,7 +450,7 @@ class DistillCkptDbService:
             latest_weights = AcidityModelWeights(**json.loads(latest_row["weights_json"]))
             if int(pit_row["retracted"]) == 1:
                 self._conn.execute("COMMIT")
-                return RetractionReceipt(int(pit_row["epoch_id"]), cur_epoch, cur_fence, (cellar_row_id, pit_code, ferment_day, sample_seq), latest_acc, True)
+                return RetractionReceipt(int(pit_row["epoch_id"]), cur_epoch, cur_fence, (cellar_row_id, pit_code, ferment_day, sample_seq), latest_acc, True, latest_weights, self._weight_digest(latest_weights), "legacy_subtraction", False, retract_batch_key)
 
             delta = PitMicroDelta(**json.loads(pit_row["delta_json"]))
             updated = CellarAccumulatorState(
@@ -227,14 +470,14 @@ class DistillCkptDbService:
             now_ts = time.time()
             self._conn.execute("UPDATE pit_commits SET retracted = 1, retracted_at = ? WHERE commit_id = ?", (now_ts, int(pit_row["commit_id"])))
             cur = self._conn.execute(
-                "INSERT INTO distill_epochs (epoch_fence, batch_key, status, policy_revision, accumulator_json, weights_json, state_digest, weight_digest, created_at) "
-                "VALUES (?, ?, 'committed', ?, ?, ?, ?, ?, ?)",
-                (cur_fence, retract_batch_key, cur_policy, json.dumps(asdict(final_acc), sort_keys=True), json.dumps(asdict(latest_weights), sort_keys=True), final_acc.state_digest, self._weight_digest(latest_weights), now_ts),
+                "INSERT INTO distill_epochs (epoch_fence, batch_key, status, policy_revision, accumulator_json, weights_json, state_digest, weight_digest, created_at, epoch_kind, retract_pit_key) "
+                "VALUES (?, ?, 'committed', ?, ?, ?, ?, ?, ?, 'correction', ?)",
+                (cur_fence, retract_batch_key, cur_policy, json.dumps(asdict(final_acc), sort_keys=True), json.dumps(asdict(latest_weights), sort_keys=True), final_acc.state_digest, self._weight_digest(latest_weights), now_ts, _pit_key_json((cellar_row_id, pit_code, ferment_day, sample_seq))),
             )
             new_epoch_id = int(cur.lastrowid)
             self._conn.execute("UPDATE ledger_meta SET current_epoch_id = ? WHERE singleton_id = 1", (new_epoch_id,))
             self._conn.execute("COMMIT")
-            return RetractionReceipt(int(pit_row["epoch_id"]), new_epoch_id, cur_fence, (cellar_row_id, pit_code, ferment_day, sample_seq), final_acc, False)
+            return RetractionReceipt(int(pit_row["epoch_id"]), new_epoch_id, cur_fence, (cellar_row_id, pit_code, ferment_day, sample_seq), final_acc, False, latest_weights, self._weight_digest(latest_weights), "legacy_subtraction", False, retract_batch_key)
         except Exception:
             self._conn.execute("ROLLBACK")
             raise

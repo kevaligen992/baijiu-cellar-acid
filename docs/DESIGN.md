@@ -61,6 +61,13 @@ pit_mash_ingest
 - 通过 `expected_epoch_id` 与 `expected_epoch_fence` 实现乐观并发冲突检测，并通过 `batch_key` 唯一约束实现幂等重放；
 - 执行 `rollback_to_epoch` 时将失效代次标记为 `rolled_back`，递增全局 `epoch_fence` 与 `active_policy_revision`，同步刷新归约器、优化器与酸败门控围栏。
 
+### 3.7 正式撤回更正：确定性重放而非梯度逆运算
+- 模型权重由 SGD 微批更新产生，梯度裁剪与学习率调度使其不可逆，朴素减法只能修复整型累加器，无法回退权重；因此撤回以“该样本从未采入”为唯一正确性基准，采用确定性重放。
+- 每个常规代次持久化重放输入：原始 `PitReading`（`pit_commits.reading_json`，与增量行一一对应，含酸败零权隔离窖的零贡献行）、`cutoff_day` 与 `micro_batch_size`。
+- 撤回分两阶段：只读 `prepare_retraction` 定位来源代次与全部已撤回主键并给出乐观头代次；随后在写事务之外逐代流式重放（内存峰值仅与单批规模相关），按代次原策略/围栏重建掩码、对齐、门控、归约与梯度更新，并在跨越回滚围栏时按 `rollback_to_epoch` 同样方式重打围栏。
+- 最终更正检查点、`pit_commits.retracted` 标记与 `spoilage_holds` 重建在单个 SQLite 事务内原子提交（`epoch_kind = 'correction'`），进程在重放途中崩溃账本保持原样，恢复后重新提交即可；`retract_batch_key` 唯一约束保证幂等，并发提交抢先推进头代次时由有限次乐观重试收敛，不阻塞正常交班。
+- 缺少重放输入的迁移前历史账本自动回退到精确整型减法（`legacy_subtraction`），保证旧数据仍可撤回。
+
 ## 4. 二期扩展预留
 
 - **分片校验和增量同步**：为跨厂区窖池同步引入按窖排粒度的增量状态摘要交换接口；

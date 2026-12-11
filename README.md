@@ -52,7 +52,7 @@ PYTHONPATH=src python3 -m baijiu_cellar_acid.cli serve --host 127.0.0.1 --port 8
 - `GET /routes`：列出全部可用路由及说明。
 - `POST /api/v1/cellar/commit`：提交窖池采样微批，执行因果截断、对齐、酸败门控、微单位归约与检查点落盘。
 - `GET /api/v1/cellar/epochs`：查询历史提交与回滚后的检查点列表及酸败隔离记录统计。
-- `POST /api/v1/cellar/retract`：对已提交的迟到/误采窖池单条记录执行精确减法撤回并生成新检查点。
+- `POST /api/v1/cellar/retract`：对已提交的误采/迟到窖池单条记录执行**正式更正**：自该记录来源批次起确定性重放（对齐→酸败门控→微单位归约→模型梯度更新），使台账均值/摘要、酸败告警隔离记录与模型权重均与“该样本从未采入”逐比特一致；极端酸败隔离窖（零权增量）同样可撤回，重放与原子检查点提交支持崩溃恢复且按 `retract_batch_key` 幂等。无重放输入的历史账本自动回退到精确减法撤回。
 - `POST /api/v1/cellar/rollback`：将账本回滚至目标检查点，同步递增跨模块围栏与策略版本以隔离旧累加器。
 
 ## 二期演进规划

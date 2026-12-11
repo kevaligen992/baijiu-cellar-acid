@@ -4,12 +4,20 @@ import json
 import threading
 import time
 import tracemalloc
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Sequence, Union
+from typing import Any, Dict, List, Mapping, Sequence, Tuple, Union
 
 from .cellar_row_reduce import CellarAccumulatorState, CellarRowReduceService
-from .distill_ckpt_db import CommitEpochRequest, DistillCkptDbService, EpochCheckpointRecord
+from .distill_ckpt_db import (
+    CommitEpochRequest,
+    DistillCkptDbService,
+    EpochCheckpointRecord,
+    EpochConflictError,
+    RetractionCorrectionRequest,
+    RetractionPlan,
+    RetractionReceipt,
+)
 from .ester_acid_align import EsterAcidAlignService
 from .ferment_parity import FermentParityService
 from .koji_param_accum import AcidityModelWeights, KojiParamAccumService
@@ -19,6 +27,11 @@ from .spoilage_gate import SpoilageGateService, SpoilagePolicy
 
 class CellarFermentPipeline:
     """Coordinated end-to-end mud-pit acidity aggregation, alignment, and WAL checkpoint pipeline."""
+
+    # A retraction commits after a short optimistic validation; concurrent batch commits may
+    # advance the head first. This bound keeps the original retract entry self-healing without
+    # blocking or delaying normal handoff commits.
+    RETRACT_CONFLICT_RETRIES = 8
 
     def __init__(self, db_path: str | Path = ":memory:") -> None:
         self._lock = threading.RLock()
@@ -63,6 +76,9 @@ class CellarFermentPipeline:
                 self.reduce_svc.encode_record_delta(rec, spoilage.attenuation_map.get(rec.canonical_key, 1.0))
                 for rec in sliced.records
             )
+            # Persist one reading per delta row (same canonical ordering) so the ledger can later
+            # reconstruct a formal "as if never sampled" correction via deterministic replay.
+            pit_readings = tuple(rec.reading.to_dict() for rec in sliced.records)
             next_acc = self._accumulator
             for delta in deltas:
                 next_acc = self.reduce_svc.apply_delta(next_acc, delta)
@@ -75,7 +91,9 @@ class CellarFermentPipeline:
 
             ckpt = self.db_svc.commit_epoch(
                 CommitEpochRequest(
-                    batch_key, exp_epoch, cur_fence, req_policy, next_acc, step_receipt.weights, deltas, spoilage.decisions
+                    batch_key, exp_epoch, cur_fence, req_policy, next_acc, step_receipt.weights, deltas,
+                    spoilage.decisions, pit_readings=pit_readings, cutoff_day=cutoff_day,
+                    micro_batch_size=step,
                 )
             )
             if not ckpt.idempotent_replay:
@@ -121,19 +139,163 @@ class CellarFermentPipeline:
                 "spoilage_holds_count": len(self.db_svc.list_spoilage_holds()),
             }
 
+    # ------------------------------------------------------------------
+    # Formal retraction correction
+    # ------------------------------------------------------------------
+
+    def _replay_epoch_chain(
+        self, plan: RetractionPlan,
+    ) -> Tuple[CellarAccumulatorState, AcidityModelWeights, Dict[int, Tuple[Any, ...]]]:
+        """Deterministically re-runs every committed batch from the source epoch onward as if
+        the retracted pit (and any previously retracted pits) had never been ingested."""
+        excluded = set(plan.excluded_retracted_keys)
+        excluded.add(plan.pit_key)
+
+        # Restore the checkpoint immediately preceding the earliest replayed epoch. When that
+        # epoch is the first committed one the chain starts from the empty initial state.
+        earliest_replay_epoch = plan.replay_epoch_ids[0]
+        prev_epoch_ids = tuple(
+            e.epoch_id
+            for e in self.db_svc.list_epochs(include_rolled_back=False)
+            if e.epoch_id < earliest_replay_epoch
+        )
+        if prev_epoch_ids:
+            base = self.db_svc.fetch_epoch_checkpoint(prev_epoch_ids[-1])
+            accumulator = base.accumulator
+            weights = base.weights
+        else:
+            accumulator = self.reduce_svc.empty_accumulator("global", plan.head_epoch_fence)
+            weights = self.optim_svc.initial_weights(1, plan.head_epoch_fence)
+
+        rebuilt_holds: Dict[int, Tuple[Any, ...]] = {}
+        for epoch_id in plan.replay_epoch_ids:
+            replay_input = self.db_svc.fetch_replay_input(epoch_id)
+            # Cross a rollback fence: stored checkpoints carry the fence that was active when the
+            # epoch originally ran; replay must restamp state exactly as rollback_to_epoch did.
+            if replay_input.epoch_fence != weights.epoch_fence:
+                accumulator = replace(accumulator, epoch_fence=replay_input.epoch_fence)
+                weights = replace(
+                    weights, revision_id=weights.revision_id + 1, epoch_fence=replay_input.epoch_fence
+                )
+
+            sliced = self.ingest_svc.ingest(
+                replay_input.pit_readings,
+                IngestPolicy(cutoff_day=replay_input.cutoff_day),
+                slice_id=f"replay-epoch-{epoch_id}",
+            )
+            kept_records = tuple(rec for rec in sliced.records if rec.canonical_key not in excluded)
+            aligned = self.align_svc.align_records(kept_records)
+            # A fresh gate per epoch honors the exact per-epoch policy/fence without the
+            # long-lived service's monotonic fence rejecting historical revisions.
+            replay_policy = SpoilagePolicy(
+                policy_revision=replay_input.policy_revision, epoch_fence=replay_input.epoch_fence
+            )
+            spoilage = SpoilageGateService(replay_policy).evaluate_batch(
+                kept_records, aligned.features, policy=replay_policy
+            )
+            for rec in kept_records:
+                delta = self.reduce_svc.encode_record_delta(
+                    rec, spoilage.attenuation_map.get(rec.canonical_key, 1.0)
+                )
+                accumulator = self.reduce_svc.apply_delta(accumulator, delta)
+
+            buf = self.optim_svc.empty_buffer(weights)
+            step = max(1, replay_input.micro_batch_size)
+            for idx in range(0, len(aligned.features), step):
+                buf = self.optim_svc.accumulate_micro_batch(
+                    buf, weights, aligned.features[idx : idx + step], spoilage.attenuation_map
+                )
+            step_receipt = self.optim_svc.finalize_step(weights, buf)
+            weights = step_receipt.weights
+            rebuilt_holds[epoch_id] = spoilage.decisions
+
+        # Final state must be stamped with the head fence observed at planning time.
+        if weights.epoch_fence != plan.head_epoch_fence:
+            accumulator = replace(accumulator, epoch_fence=plan.head_epoch_fence)
+            weights = replace(
+                weights, revision_id=weights.revision_id + 1, epoch_fence=plan.head_epoch_fence
+            )
+        accumulator = replace(accumulator, epoch_fence=plan.head_epoch_fence)
+        return accumulator, weights, rebuilt_holds
+
+    def _retract_via_formal_correction(
+        self, plan: RetractionPlan, retract_batch_key: str
+    ) -> RetractionReceipt:
+        # Replay happens outside any DB write transaction so a crash during recomputation leaves
+        # the ledger untouched; only the final commit is atomic.
+        corrected_acc, corrected_weights, rebuilt_holds = self._replay_epoch_chain(plan)
+        request = RetractionCorrectionRequest(
+            retract_batch_key=retract_batch_key,
+            plan=plan,
+            corrected_accumulator=corrected_acc,
+            corrected_weights=corrected_weights,
+            rebuilt_spoilage_decisions=rebuilt_holds,
+            expected_head_epoch_id=plan.expected_head_epoch_id,
+            expected_epoch_fence=plan.head_epoch_fence,
+        )
+        return self.db_svc.commit_retraction_correction(request)
+
     def retract_pit(self, cellar_row_id: str, pit_code: str, ferment_day: int, sample_seq: int, retract_batch_key: str) -> Dict[str, Any]:
         with self._lock:
-            receipt = self.db_svc.retract_pit_commit(cellar_row_id, pit_code, int(ferment_day), int(sample_seq), retract_batch_key)
-            self._accumulator = receipt.updated_accumulator
-            self._current_epoch_id = receipt.new_epoch_id
-            snap = self.reduce_svc.build_snapshot(receipt.updated_accumulator, {})
-            return {
-                "retracted_epoch_id": receipt.retracted_epoch_id, "new_epoch_id": receipt.new_epoch_id,
-                "epoch_fence": receipt.epoch_fence, "pit_key": list(receipt.pit_key),
-                "already_retracted": receipt.already_retracted,
-                "active_count": receipt.updated_accumulator.active_count,
-                "mean_acidity": snap.mean_acidity, "state_digest": receipt.updated_accumulator.state_digest,
-            }
+            attempt = 0
+            while True:
+                plan = self.db_svc.prepare_retraction(cellar_row_id, pit_code, int(ferment_day), int(sample_seq))
+
+                # Already retracted: the formal correction checkpoint already exists; return it
+                # deterministically instead of double-applying or erroring.
+                if plan.already_retracted and plan.prior_correction_epoch_id is not None:
+                    prior = self.db_svc.fetch_epoch_checkpoint(plan.prior_correction_epoch_id)
+                    self._accumulator = prior.accumulator
+                    self._weights = prior.weights
+                    self._current_epoch_id = prior.epoch_id
+                    snap = self.reduce_svc.build_snapshot(prior.accumulator, {})
+                    return {
+                        "retracted_epoch_id": plan.source_epoch_id, "new_epoch_id": prior.epoch_id,
+                        "epoch_fence": prior.epoch_fence, "pit_key": list(plan.pit_key),
+                        "already_retracted": True, "idempotent_replay": True,
+                        "correction_mode": "formal_replay",
+                        "active_count": prior.accumulator.active_count,
+                        "mean_acidity": snap.mean_acidity,
+                        "state_digest": prior.state_digest, "weight_digest": prior.weight_digest,
+                        "weights": prior.weights.to_dict(),
+                    }
+
+                try:
+                    if plan.replay_available:
+                        receipt = self._retract_via_formal_correction(plan, retract_batch_key)
+                    else:
+                        # Ledgers written before the correction migration lack replay inputs;
+                        # retain the exact integer subtraction fallback for those rows.
+                        receipt = self.db_svc.retract_pit_commit(
+                            cellar_row_id, pit_code, int(ferment_day), int(sample_seq), retract_batch_key
+                        )
+                except EpochConflictError:
+                    # A concurrent batch commit advanced the head; replan and retry without
+                    # blocking the handoff commit that raced us.
+                    attempt += 1
+                    if attempt >= self.RETRACT_CONFLICT_RETRIES:
+                        raise
+                    continue
+
+                self._accumulator = receipt.updated_accumulator
+                if receipt.corrected_weights is not None:
+                    self._weights = receipt.corrected_weights
+                self._current_epoch_id = receipt.new_epoch_id
+                snap = self.reduce_svc.build_snapshot(receipt.updated_accumulator, {})
+                response = {
+                    "retracted_epoch_id": receipt.retracted_epoch_id, "new_epoch_id": receipt.new_epoch_id,
+                    "epoch_fence": receipt.epoch_fence, "pit_key": list(receipt.pit_key),
+                    "already_retracted": receipt.already_retracted,
+                    "idempotent_replay": receipt.idempotent_replay,
+                    "correction_mode": receipt.correction_mode,
+                    "active_count": receipt.updated_accumulator.active_count,
+                    "mean_acidity": snap.mean_acidity,
+                    "state_digest": receipt.updated_accumulator.state_digest,
+                }
+                if receipt.corrected_weights is not None:
+                    response["weight_digest"] = receipt.corrected_weight_digest
+                    response["weights"] = receipt.corrected_weights.to_dict()
+                return response
 
     def rollback_epoch(self, target_epoch_id: int) -> Dict[str, Any]:
         with self._lock:

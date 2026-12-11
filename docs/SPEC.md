@@ -33,9 +33,9 @@
 
 ### 2.3 SQLite 账本表结构 (`distill_ckpt_db`)
 1. `ledger_meta`：单行元数据表，维护 `current_epoch_id`、`current_epoch_fence`、`active_policy_revision`。
-2. `distill_epochs`：检查点主表，按 `batch_key UNIQUE` 保证幂等，记录 `status`（`committed` / `rolled_back`）、序列化累加器、模型权重与摘要。
-3. `pit_commits`：单窖池微单位增量明细表，支持按四元组主键定位并标记 `retracted = 1`。
-4. `spoilage_holds`：酸败衰减与隔离审计表，记录 `decision_label`、`risk_logit`、`normalized_risk_prob`、`attenuation_weight`、`reason` 与 `policy_revision`。
+2. `distill_epochs`：检查点主表，按 `batch_key UNIQUE` 保证幂等，记录 `status`（`committed` / `rolled_back`）、序列化累加器、模型权重与摘要。`epoch_kind` 区分常规提交（`commit`）与撤回更正检查点（`correction`）；常规提交额外持久化 `cutoff_day`、`micro_batch_size` 以支持确定性重放，更正检查点以 `retract_pit_key` 记录被撤回的四元组主键。
+3. `pit_commits`：单窖池微单位增量明细表，支持按四元组主键定位并标记 `retracted = 1`；酸败零权隔离窖也会写入零贡献行，`reading_json` 保存该条原始采样，使隔离窖可撤回且整批可重放。
+4. `spoilage_holds`：酸败衰减与隔离审计表，记录 `decision_label`、`risk_logit`、`normalized_risk_prob`、`attenuation_weight`、`reason` 与 `policy_revision`；正式更正时按重放结果对受影响代次原子重建。
 
 ## 3. HTTP API 契约
 
@@ -78,7 +78,14 @@
 返回当前账本元数据、检查点列表及 `spoilage_holds_count`。
 
 ### `POST /api/v1/cellar/retract`
-请求体需提供 `cellar_row_id`、`pit_code`、`ferment_day`、`sample_seq` 与 `retract_batch_key`。成功返回 `200 OK` 及撤回后最新 `state_digest`；未命中返回 `404 Not Found`。
+请求体需提供 `cellar_row_id`、`pit_code`、`ferment_day`、`sample_seq` 与 `retract_batch_key`。成功返回 `200 OK` 及更正后最新 `state_digest`、`weight_digest` 与 `correction_mode`；未命中返回 `404 Not Found`。
+
+正式更正语义（`correction_mode = "formal_replay"`）：
+- 自误采样本所在来源代次（含此前已撤回样本的更早来源代次）起，按原 `cutoff_day` 与 `micro_batch_size` 确定性重放全部已提交批次，重放时排除撤回样本；
+- 重放逐环节复现 ingest 掩码、移位矩对齐、酸败门控（含原策略版本与围栏）、微单位归约与微批梯度更新，因此更正后的酸度均值/摘要、酸败告警与模型权重与该样本从未采入时完全一致；
+- 极端酸败隔离窖（衰减权重为 0、增量为零贡献）同样持久化并可撤回，撤回后其酸败隔离记录随重放原子清除或重建；
+- 重放计算在写事务之外执行，最终更正检查点、`retracted` 标记与告警重建在单个 `BEGIN IMMEDIATE` 事务内提交，崩溃后不会出现半生效；同一 `retract_batch_key` 重放为幂等重放，并发新窖批提交不会被阻塞，仅在头代次前移时触发有限次乐观重试；
+- 对早于重放字段迁移、缺少重放输入的历史账本，自动回退为 `correction_mode = "legacy_subtraction"` 的精确整型减法撤回。
 
 ### `POST /api/v1/cellar/rollback`
 请求体需提供 `target_epoch_id`。成功返回 `200 OK` 及递增后的 `new_epoch_fence`、`new_policy_revision` 与恢复后摘要；目标不存在返回 `404 Not Found`。
