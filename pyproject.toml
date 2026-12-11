@@ -1,0 +1,15 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "baijiu-cellar-acid"
+version = "1.0.0"
+description = "Strong-aroma baijiu mud-pit yellow-water and mash acidity micro-batch sharded aggregation and numerical alignment engine."
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-ra"
